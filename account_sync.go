@@ -156,12 +156,13 @@ func generateSixDigitCode() string {
 }
 
 type authedIdentity struct {
-	UserKey     string
-	UID         string
-	Email       string
-	DisplayName string
-	PhotoURL    string
-	SessionID   string
+	UserKey        string
+	UID            string
+	Email          string
+	DisplayName    string
+	PhotoURL       string
+	SessionID      string
+	CallerPlatform string
 }
 
 func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (*authedIdentity, error) {
@@ -181,12 +182,13 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 		}
 		_ = s.touchSession(ctx, sess.SessionID)
 		return &authedIdentity{
-			UserKey:     sess.UserKey,
-			UID:         sess.UID,
-			Email:       sess.Email,
-			DisplayName: sess.DisplayName,
-			PhotoURL:    sess.PhotoURL,
-			SessionID:   sess.SessionID,
+			UserKey:        sess.UserKey,
+			UID:            sess.UID,
+			Email:          sess.Email,
+			DisplayName:    sess.DisplayName,
+			PhotoURL:       sess.PhotoURL,
+			SessionID:      sess.SessionID,
+			CallerPlatform: sess.Platform,
 		}, nil
 	}
 
@@ -198,6 +200,7 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 		return nil, errors.New("email_required")
 	}
 
+	callerPlatform := strings.TrimSpace(r.Header.Get("X-Client-Platform"))
 	if reqSessID := strings.TrimSpace(r.Header.Get("X-Session-Id")); reqSessID != "" {
 		sess, _ := s.findSessionByID(ctx, reqSessID)
 		if sess != nil && sess.UserKey == normalizeEmailKey(claims.Email, claims.UID) && sess.Revoked {
@@ -205,16 +208,20 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 		}
 		if sess != nil && sess.UserKey == normalizeEmailKey(claims.Email, claims.UID) {
 			_ = s.touchSession(ctx, reqSessID)
+			if callerPlatform == "" {
+				callerPlatform = sess.Platform
+			}
 		}
 	}
 
 	return &authedIdentity{
-		UserKey:     normalizeEmailKey(claims.Email, claims.UID),
-		UID:         claims.UID,
-		Email:       claims.Email,
-		DisplayName: claims.Name,
-		PhotoURL:    claims.Picture,
-		SessionID:   strings.TrimSpace(r.Header.Get("X-Session-Id")),
+		UserKey:        normalizeEmailKey(claims.Email, claims.UID),
+		UID:            claims.UID,
+		Email:          claims.Email,
+		DisplayName:    claims.Name,
+		PhotoURL:       claims.Picture,
+		SessionID:      strings.TrimSpace(r.Header.Get("X-Session-Id")),
+		CallerPlatform: callerPlatform,
 	}, nil
 }
 
@@ -920,6 +927,16 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_json"})
+			return
+		}
+		isCallerTV := strings.EqualFold(id.CallerPlatform, "tv") ||
+			strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Client-Platform")), "tv")
+		targetID := strings.TrimSpace(req.SessionID)
+		if isCallerTV && (req.RevokeAllOthers || (targetID != "" && targetID != id.SessionID)) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"ok":    false,
+				"error": "Remote logout is disabled on Smart TV. Use LofiQ Mobile or Desktop to manage other devices.",
+			})
 			return
 		}
 		modified, err := s.RevokeSessions(r.Context(), id, req.SessionID, req.RevokeAllOthers)
