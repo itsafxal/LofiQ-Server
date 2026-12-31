@@ -14,6 +14,7 @@ import (
 
 type RoomStore struct {
 	client *mongo.Client
+	db     *mongo.Database
 	col    *mongo.Collection
 }
 
@@ -41,7 +42,8 @@ func NewRoomStore(ctx context.Context, mongoURI, dbName string) (*RoomStore, err
 	if dbName == "" {
 		dbName = "lofiq_sync"
 	}
-	col := client.Database(dbName).Collection("listen_together_rooms")
+	db := client.Database(dbName)
+	col := db.Collection("listen_together_rooms")
 
 	// Auto-expire finished or abandoned rooms after expiresAt via MongoDB TTL index (0 app overhead).
 	idxModel := mongo.IndexModel{
@@ -52,8 +54,37 @@ func NewRoomStore(ctx context.Context, mongoURI, dbName string) (*RoomStore, err
 		log.Printf("[STORE] TTL index warning: %v", err)
 	}
 
-	log.Printf("[STORE] Connected to MongoDB (%s.listen_together_rooms)", dbName)
-	return &RoomStore{client: client, col: col}, nil
+	receiptsIdx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "dateKey", Value: 1}},
+		Options: options.Index().SetName("analytics_receipt_date_idx"),
+	}
+	if _, err := db.Collection("site_analytics_receipts").Indexes().CreateOne(ctx, receiptsIdx); err != nil {
+		log.Printf("[STORE] Analytics index warning: %v", err)
+	}
+
+	log.Printf("[STORE] Connected to MongoDB (%s.listen_together_rooms + analytics)", dbName)
+	return &RoomStore{client: client, db: db, col: col}, nil
+}
+
+func (s *RoomStore) AnalyticsReceiptsCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("site_analytics_receipts")
+}
+
+func (s *RoomStore) AnalyticsDailyCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("site_analytics_daily")
+}
+
+func (s *RoomStore) AnalyticsSummaryCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("site_analytics_summary")
 }
 
 func (s *RoomStore) IsMongoConnected() bool {

@@ -96,7 +96,19 @@ func main() {
 	}()
 
 	hub := NewRoomHub(store)
+	analytics := NewAnalyticsService(store)
 	limiter := newRateLimiter()
+
+	applyAnalyticsCors := func(w http.ResponseWriter, r *http.Request) {
+		origin := r.Header.Get("Origin")
+		if isAnalyticsAllowedOrigin(origin) {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Vary", "Origin")
+		}
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-App-Key")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	}
 
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  4096,
@@ -209,6 +221,84 @@ func main() {
 		code := strings.TrimPrefix(r.URL.Path, "/ws/rooms/")
 		code = strings.TrimSuffix(code, "/")
 		hub.HandleWebSocket(w, r, code, &upgrader)
+	})
+
+	mux.HandleFunc("/api/analytics/track", func(w http.ResponseWriter, r *http.Request) {
+		applyAnalyticsCors(w, r)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
+			return
+		}
+		if !limiter.allow(clientIP(r), 40, 30_000) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "rate_limit_exceeded"})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+		var req AnalyticsTrackRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusOK, AnalyticsTrackResponse{OK: true, Counted: false, Reason: "invalid_payload"})
+			return
+		}
+		res := analytics.TrackEvent(r.Context(), r, req)
+		writeJSON(w, http.StatusOK, res)
+	})
+
+	mux.HandleFunc("/api/analytics/dashboard", func(w http.ResponseWriter, r *http.Request) {
+		applyAnalyticsCors(w, r)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
+			return
+		}
+		if _, err := analytics.VerifyOwnerBearer(r.Context(), r.Header.Get("Authorization")); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		rangeParam := r.URL.Query().Get("range")
+		if rangeParam == "" {
+			rangeParam = "7d"
+		}
+		data, err := analytics.GetDashboard(r.Context(), rangeParam)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "dashboard_query_failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, data)
+	})
+
+	mux.HandleFunc("/api/analytics/migrate", func(w http.ResponseWriter, r *http.Request) {
+		applyAnalyticsCors(w, r)
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method_not_allowed"})
+			return
+		}
+		if _, err := analytics.VerifyOwnerBearer(r.Context(), r.Header.Get("Authorization")); err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 2*1024*1024)
+		var req AnalyticsMigrateRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid_json"})
+			return
+		}
+		out, err := analytics.MigrateFromFirebase(r.Context(), req)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "migration_failed"})
+			return
+		}
+		writeJSON(w, http.StatusOK, out)
 	})
 
 	srv := &http.Server{
