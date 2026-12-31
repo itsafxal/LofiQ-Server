@@ -128,6 +128,7 @@ type UserLibraryDoc struct {
 type AccountSyncService struct {
 	store     *RoomStore
 	analytics *AnalyticsService
+	syncHub   *UserSyncHub
 	memMu     sync.RWMutex
 	memSess   map[string]DeviceSessionDoc
 	memQR     map[string]QrPairingDoc
@@ -138,6 +139,7 @@ func NewAccountSyncService(store *RoomStore, analytics *AnalyticsService) *Accou
 	return &AccountSyncService{
 		store:     store,
 		analytics: analytics,
+		syncHub:   NewUserSyncHub(),
 		memSess:   make(map[string]DeviceSessionDoc),
 		memQR:     make(map[string]QrPairingDoc),
 		memLib:    make(map[string]UserLibraryDoc),
@@ -194,6 +196,9 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 		token = strings.TrimSpace(r.Header.Get("X-Session-Token"))
 	}
 	if token == "" {
+		token = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
+	if token == "" {
 		return nil, errors.New("missing authentication token")
 	}
 
@@ -224,7 +229,11 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 	}
 
 	callerPlatform := strings.TrimSpace(r.Header.Get("X-Client-Platform"))
-	if reqSessID := strings.TrimSpace(r.Header.Get("X-Session-Id")); reqSessID != "" {
+	reqSessID := strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	if reqSessID == "" {
+		reqSessID = strings.TrimSpace(r.URL.Query().Get("sessionId"))
+	}
+	if reqSessID != "" {
 		sess, _ := s.findSessionByID(ctx, reqSessID)
 		if sess != nil && sess.UserKey == normalizeEmailKey(claims.Email, claims.UID) && sess.Revoked {
 			return nil, errors.New("session_revoked")
@@ -976,6 +985,7 @@ func (s *AccountSyncService) RegisterRoutes(
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "session_create_failed"})
 			return
 		}
+		s.syncHub.BroadcastSessionsChanged(sess.UserKey, sess.SessionID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":           true,
 			"sessionId":    sess.SessionID,
@@ -1075,6 +1085,8 @@ func (s *AccountSyncService) RegisterRoutes(
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.syncHub.BroadcastSessionRevoked(id.UserKey, targetID, req.RevokeAllOthers, id.SessionID)
+		s.syncHub.BroadcastSessionsChanged(id.UserKey, id.SessionID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revokedCount": modified})
 	})
 
@@ -1173,11 +1185,20 @@ func (s *AccountSyncService) RegisterRoutes(
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		s.syncHub.BroadcastSessionsChanged(id.UserKey, "")
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":         true,
 			"deviceName": approvedDoc.DeviceName,
 			"platform":   approvedDoc.Platform,
 		})
+	})
+
+	mux.HandleFunc("/api/library/ws", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAppKey(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "unauthorized"})
+			return
+		}
+		s.syncHub.HandleWebSocket(w, r, s)
 	})
 
 	mux.HandleFunc("/api/library/sync", func(w http.ResponseWriter, r *http.Request) {
@@ -1216,6 +1237,7 @@ func (s *AccountSyncService) RegisterRoutes(
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "library_sync_failed"})
 				return
 			}
+			s.syncHub.BroadcastLibraryUpdated(id.UserKey, id.SessionID, merged)
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "library": merged})
 			return
 		}
