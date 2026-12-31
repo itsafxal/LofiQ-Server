@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	roomCodeAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+	roomCodeAlphabet = "0123456789"
 	roomTTL          = 12 * time.Hour
 	wsWriteWait      = 8 * time.Second
 	wsPongWait       = 55 * time.Second
@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	roomCodeRegex = regexp.MustCompile(`^SRG-[A-Z0-9]{4,12}$`)
+	roomCodeRegex = regexp.MustCompile(`^LOFIQ-[0-9]{4}$`)
 	allowedEmojis = map[string]bool{
 		"🔥": true,
 		"❤️": true,
@@ -42,15 +42,13 @@ var (
 func NormalizeRoomCode(input string) string {
 	clean := strings.ToUpper(strings.TrimSpace(input))
 	clean = strings.ReplaceAll(clean, " ", "")
+	clean = strings.ReplaceAll(clean, "#", "")
 	clean = strings.ReplaceAll(clean, "-", "")
-	var normalized string
-	if strings.HasPrefix(clean, "SRG") {
-		normalized = "SRG-" + strings.TrimPrefix(clean, "SRG")
-	} else if len(clean) >= 4 && len(clean) <= 12 {
-		normalized = "SRG-" + clean
-	} else {
+	clean = strings.TrimPrefix(clean, "LOFIQ")
+	if len(clean) != 4 {
 		return ""
 	}
+	normalized := "LOFIQ-" + clean
 	if !roomCodeRegex.MatchString(normalized) {
 		return ""
 	}
@@ -58,7 +56,7 @@ func NormalizeRoomCode(input string) string {
 }
 
 func generateRoomCode() (string, error) {
-	chars := make([]byte, 8)
+	chars := make([]byte, 4)
 	maxIdx := big.NewInt(int64(len(roomCodeAlphabet)))
 	for i := range chars {
 		n, err := rand.Int(rand.Reader, maxIdx)
@@ -67,7 +65,7 @@ func generateRoomCode() (string, error) {
 		}
 		chars[i] = roomCodeAlphabet[n.Int64()]
 	}
-	return "SRG-" + string(chars), nil
+	return "LOFIQ-" + string(chars), nil
 }
 
 func generateRandomHex(numBytes int) (string, error) {
@@ -133,9 +131,29 @@ func (h *RoomHub) Metrics() (activeRooms int, totalConns int) {
 }
 
 func (h *RoomHub) CreateRoom(ctx context.Context, req CreateRoomRequest) (*CreateRoomResponse, error) {
-	roomCode, err := generateRoomCode()
-	if err != nil {
-		return nil, err
+	var roomCode string
+	for attempt := 0; attempt < 25; attempt++ {
+		candidate, err := generateRoomCode()
+		if err != nil {
+			return nil, err
+		}
+		h.mu.RLock()
+		existing, inMem := h.rooms[candidate]
+		inUse := inMem && existing.state.Active
+		h.mu.RUnlock()
+		if !inUse {
+			if stored, _ := h.store.GetRoom(ctx, candidate); stored == nil || !stored.Active {
+				roomCode = candidate
+				break
+			}
+		}
+	}
+	if roomCode == "" {
+		candidate, err := generateRoomCode()
+		if err != nil {
+			return nil, err
+		}
+		roomCode = candidate
 	}
 	hostToken, err := generateRandomHex(24)
 	if err != nil {
