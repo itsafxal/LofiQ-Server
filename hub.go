@@ -97,10 +97,11 @@ func (c *clientConn) closeSignal() {
 }
 
 type activeRoom struct {
-	mu          sync.RWMutex
-	state       RoomState
-	clients     map[*clientConn]bool
-	lastSavedID string
+	mu              sync.RWMutex
+	state           RoomState
+	clients         map[*clientConn]bool
+	lastSavedID     string
+	idleDeleteTimer *time.Timer
 }
 
 type RoomHub struct {
@@ -343,6 +344,10 @@ func (h *RoomHub) HandleWebSocket(w http.ResponseWriter, r *http.Request, roomCo
 	}
 
 	ar.mu.Lock()
+	if ar.idleDeleteTimer != nil {
+		ar.idleDeleteTimer.Stop()
+		ar.idleDeleteTimer = nil
+	}
 	ar.clients[c] = true
 	ar.state.ListenerCount = countUniqueParticipants(ar.clients)
 	snapshotCopy := ar.state
@@ -575,18 +580,41 @@ func (h *RoomHub) handleDisconnect(ar *activeRoom, c *clientConn) {
 	}
 
 	if remainingClients == 0 {
-		// Release unused RAM hub cleanly while MongoDB retains TTL-backed room snapshot if still active.
-		h.mu.Lock()
-		if cur, ok := h.rooms[roomCode]; ok && cur == ar {
-			cur.mu.RLock()
-			empty := len(cur.clients) == 0
-			cur.mu.RUnlock()
-			if empty {
-				delete(h.rooms, roomCode)
-			}
+		// Wait briefly for quick reconnects, then purge abandoned room from RAM and MongoDB.
+		ar.mu.Lock()
+		if ar.idleDeleteTimer != nil {
+			ar.idleDeleteTimer.Stop()
 		}
-		h.mu.Unlock()
+		ar.idleDeleteTimer = time.AfterFunc(60*time.Second, func() {
+			h.cleanupIdleRoom(roomCode)
+		})
+		ar.mu.Unlock()
 	}
+}
+
+func (h *RoomHub) cleanupIdleRoom(roomCode string) {
+	h.mu.Lock()
+	ar, ok := h.rooms[roomCode]
+	if !ok {
+		h.mu.Unlock()
+		return
+	}
+	ar.mu.Lock()
+	empty := len(ar.clients) == 0
+	if empty {
+		ar.idleDeleteTimer = nil
+	}
+	ar.mu.Unlock()
+	if !empty {
+		h.mu.Unlock()
+		return
+	}
+	delete(h.rooms, roomCode)
+	h.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	_ = h.store.DeleteRoom(ctx, roomCode)
 }
 
 func (h *RoomHub) closeRoomAsHost(ar *activeRoom) {
@@ -594,6 +622,10 @@ func (h *RoomHub) closeRoomAsHost(ar *activeRoom) {
 	if !ar.state.Active {
 		ar.mu.Unlock()
 		return
+	}
+	if ar.idleDeleteTimer != nil {
+		ar.idleDeleteTimer.Stop()
+		ar.idleDeleteTimer = nil
 	}
 	ar.state.Active = false
 	ar.state.ListenerCount = 0
@@ -606,9 +638,15 @@ func (h *RoomHub) closeRoomAsHost(ar *activeRoom) {
 		ServerTimeMs: time.Now().UnixMilli(),
 	}, nil)
 
+	h.mu.Lock()
+	if cur, ok := h.rooms[roomCode]; ok && cur == ar {
+		delete(h.rooms, roomCode)
+	}
+	h.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		_ = h.store.MarkRoomInactive(ctx, roomCode)
+		_ = h.store.DeleteRoom(ctx, roomCode)
 	}()
 }

@@ -78,6 +78,9 @@ func NewRoomStore(ctx context.Context, mongoURI, dbName string) (*RoomStore, err
 	}
 	_, _ = db.Collection("qr_pairings").Indexes().CreateOne(ctx, qrTTLIdx)
 
+	// Clean up any leftover closed rooms from previous server runs so only live rooms remain.
+	_, _ = col.DeleteMany(ctx, bson.M{"active": false})
+
 	log.Printf("[STORE] Connected to MongoDB (%s.listen_together_rooms + analytics + sync)", dbName)
 	return &RoomStore{client: client, db: db, col: col}, nil
 }
@@ -190,19 +193,13 @@ func (s *RoomStore) UpdatePlaybackSnapshot(ctx context.Context, room *RoomState)
 }
 
 func (s *RoomStore) MarkRoomInactive(ctx context.Context, roomCode string) error {
+	return s.DeleteRoom(ctx, roomCode)
+}
+
+func (s *RoomStore) DeleteRoom(ctx context.Context, roomCode string) error {
 	if !s.IsMongoConnected() {
 		return nil
 	}
-	_, err := s.col.UpdateOne(
-		ctx,
-		bson.M{"_id": roomCode},
-		bson.M{
-			"$set": bson.M{
-				"active":        false,
-				"listenerCount": 0,
-				"lastUpdatedMs": time.Now().UnixMilli(),
-			},
-		},
-	)
+	_, err := s.col.DeleteOne(ctx, bson.M{"_id": roomCode})
 	return err
 }
