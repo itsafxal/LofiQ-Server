@@ -1,0 +1,5 @@
+.env
+*.exe
+*.bin
+listen-together-server
+.DS_Store
