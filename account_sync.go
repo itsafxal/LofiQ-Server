@@ -62,16 +62,37 @@ type QrPairingDoc struct {
 
 type SyncedSongRecord struct {
 	ID                string `bson:"id" json:"id"`
+	SongID            string `bson:"songId,omitempty" json:"songId,omitempty"`
 	Title             string `bson:"title" json:"title"`
 	Artist            string `bson:"artist" json:"artist"`
 	Album             string `bson:"album" json:"album"`
 	ArtworkURL        string `bson:"artworkUrl" json:"artworkUrl"`
 	HighResArtworkURL string `bson:"highResArtworkUrl,omitempty" json:"highResArtworkUrl,omitempty"`
+	SourceURL         string `bson:"sourceUrl,omitempty" json:"sourceUrl,omitempty"`
 	DurationSeconds   int64  `bson:"durationSeconds" json:"durationSeconds"`
 	ProviderID        string `bson:"providerId" json:"providerId"`
 	AddedAt           int64  `bson:"addedAt" json:"addedAt"`
 	IsFavorite        bool   `bson:"isFavorite,omitempty" json:"isFavorite,omitempty"`
 	UpdatedAtMs       int64  `bson:"updatedAtMs" json:"updatedAtMs"`
+}
+
+func normalizeSyncedSong(sng *SyncedSongRecord, fallbackNowMs int64) {
+	if sng.ID == "" && sng.SongID != "" {
+		sng.ID = sng.SongID
+	}
+	if sng.SongID == "" && sng.ID != "" {
+		sng.SongID = sng.ID
+	}
+	if sng.UpdatedAtMs <= 0 {
+		if sng.AddedAt > 0 {
+			sng.UpdatedAtMs = sng.AddedAt
+		} else {
+			sng.UpdatedAtMs = fallbackNowMs
+		}
+	}
+	if sng.AddedAt <= 0 {
+		sng.AddedAt = sng.UpdatedAtMs
+	}
 }
 
 type SyncedFavoriteTombstone struct {
@@ -80,14 +101,15 @@ type SyncedFavoriteTombstone struct {
 }
 
 type SyncedPlaylistRecord struct {
-	ID          string   `bson:"id" json:"id"`
-	Name        string   `bson:"name" json:"name"`
-	Description string   `bson:"description,omitempty" json:"description,omitempty"`
-	ArtworkURL  string   `bson:"artworkUrl,omitempty" json:"artworkUrl,omitempty"`
-	SongIDs     []string `bson:"songIds" json:"songIds"`
-	CreatedAt   int64    `bson:"createdAt" json:"createdAt"`
-	UpdatedAtMs int64    `bson:"updatedAtMs" json:"updatedAtMs"`
-	Source      string   `bson:"source,omitempty" json:"source,omitempty"`
+	ID          string             `bson:"id" json:"id"`
+	Name        string             `bson:"name" json:"name"`
+	Description string             `bson:"description,omitempty" json:"description,omitempty"`
+	ArtworkURL  string             `bson:"artworkUrl,omitempty" json:"artworkUrl,omitempty"`
+	SongIDs     []string           `bson:"songIds" json:"songIds"`
+	Songs       []SyncedSongRecord `bson:"songs,omitempty" json:"songs,omitempty"`
+	CreatedAt   int64              `bson:"createdAt" json:"createdAt"`
+	UpdatedAtMs int64              `bson:"updatedAtMs" json:"updatedAtMs"`
+	Source      string             `bson:"source,omitempty" json:"source,omitempty"`
 }
 
 type UserLibraryDoc struct {
@@ -702,6 +724,7 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 	}
 	songsByID := make(map[string]SyncedSongRecord, len(current.Favorites)+len(incoming.Favorites))
 	for _, sng := range current.Favorites {
+		normalizeSyncedSong(&sng, nowMs)
 		if sng.ID != "" {
 			songsByID[sng.ID] = sng
 			if _, ok := toggles[sng.ID]; !ok {
@@ -717,11 +740,9 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 	}
 
 	for _, sng := range incoming.Favorites {
+		normalizeSyncedSong(&sng, nowMs)
 		if sng.ID == "" {
 			continue
-		}
-		if sng.UpdatedAtMs <= 0 {
-			sng.UpdatedAtMs = nowMs
 		}
 		if prev, ok := songsByID[sng.ID]; !ok || sng.UpdatedAtMs >= prev.UpdatedAtMs {
 			songsByID[sng.ID] = sng
@@ -740,6 +761,7 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 			continue
 		}
 		sng.IsFavorite = true
+		normalizeSyncedSong(&sng, nowMs)
 		mergedFavs = append(mergedFavs, sng)
 	}
 	sort.Slice(mergedFavs, func(i, j int) bool {
@@ -759,6 +781,9 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 	plsByID := make(map[string]SyncedPlaylistRecord, len(current.Playlists)+len(incoming.Playlists))
 	for _, pl := range current.Playlists {
 		if pl.ID != "" {
+			for i := range pl.Songs {
+				normalizeSyncedSong(&pl.Songs[i], nowMs)
+			}
 			plsByID[pl.ID] = pl
 		}
 	}
@@ -766,10 +791,28 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 		if pl.ID == "" {
 			continue
 		}
+		for i := range pl.Songs {
+			normalizeSyncedSong(&pl.Songs[i], nowMs)
+		}
+		if len(pl.SongIDs) == 0 && len(pl.Songs) > 0 {
+			ids := make([]string, 0, len(pl.Songs))
+			for _, ps := range pl.Songs {
+				if ps.ID != "" {
+					ids = append(ids, ps.ID)
+				}
+			}
+			pl.SongIDs = ids
+		}
+		if pl.SongIDs == nil {
+			pl.SongIDs = []string{}
+		}
 		if pl.UpdatedAtMs <= 0 {
 			pl.UpdatedAtMs = nowMs
 		}
 		if prev, ok := plsByID[pl.ID]; !ok || pl.UpdatedAtMs >= prev.UpdatedAtMs {
+			if len(pl.Songs) == 0 && len(prev.Songs) > 0 && pl.UpdatedAtMs == prev.UpdatedAtMs {
+				pl.Songs = prev.Songs
+			}
 			plsByID[pl.ID] = pl
 		}
 	}
