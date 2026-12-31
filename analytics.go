@@ -618,50 +618,54 @@ func (a *AnalyticsService) getPublicKeyForKid(ctx context.Context, kid string) (
 	return key, nil
 }
 
-func (a *AnalyticsService) VerifyOwnerBearer(ctx context.Context, authHeader string) (string, error) {
-	if !strings.HasPrefix(authHeader, "Bearer ") {
-		return "", errors.New("missing bearer token")
-	}
-	rawToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
-	parts := strings.Split(rawToken, ".")
+type verifiedFirebaseClaims struct {
+	UID           string
+	Email         string
+	Name          string
+	Picture       string
+	EmailVerified bool
+}
+
+func (a *AnalyticsService) VerifyAnyFirebaseIDToken(ctx context.Context, rawToken string) (*verifiedFirebaseClaims, error) {
+	parts := strings.Split(strings.TrimSpace(rawToken), ".")
 	if len(parts) != 3 {
-		return "", errors.New("malformed JWT")
+		return nil, errors.New("malformed JWT")
 	}
 
 	hdrBytes, err := base64.RawURLEncoding.DecodeString(parts[0])
 	if err != nil {
-		return "", errors.New("invalid JWT header")
+		return nil, errors.New("invalid JWT header")
 	}
 	var hdr struct {
 		Alg string `json:"alg"`
 		Kid string `json:"kid"`
 	}
 	if err := json.Unmarshal(hdrBytes, &hdr); err != nil {
-		return "", errors.New("invalid JWT header json")
+		return nil, errors.New("invalid JWT header json")
 	}
 	if hdr.Alg != "RS256" || hdr.Kid == "" {
-		return "", errors.New("unsupported JWT algorithm")
+		return nil, errors.New("unsupported JWT algorithm")
 	}
 
 	pubKey, err := a.getPublicKeyForKid(ctx, hdr.Kid)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(parts[2])
 	if err != nil {
-		return "", errors.New("invalid JWT signature encoding")
+		return nil, errors.New("invalid JWT signature encoding")
 	}
 
 	signingInput := parts[0] + "." + parts[1]
 	digest := sha256.Sum256([]byte(signingInput))
 	if err := rsa.VerifyPKCS1v15(pubKey, crypto.SHA256, digest[:], sigBytes); err != nil {
-		return "", errors.New("invalid JWT signature")
+		return nil, errors.New("invalid JWT signature")
 	}
 
 	claimBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
 	if err != nil {
-		return "", errors.New("invalid JWT claims")
+		return nil, errors.New("invalid JWT claims")
 	}
 	var claims struct {
 		Aud           string `json:"aud"`
@@ -670,19 +674,40 @@ func (a *AnalyticsService) VerifyOwnerBearer(ctx context.Context, authHeader str
 		Exp           int64  `json:"exp"`
 		Iat           int64  `json:"iat"`
 		Email         string `json:"email"`
+		Name          string `json:"name"`
+		Picture       string `json:"picture"`
 		EmailVerified bool   `json:"email_verified"`
 	}
 	if err := json.Unmarshal(claimBytes, &claims); err != nil {
-		return "", errors.New("invalid JWT claims json")
+		return nil, errors.New("invalid JWT claims json")
 	}
 
 	nowSec := time.Now().Unix()
 	expectedIss := "https://securetoken.google.com/" + firebaseAnalyticsProjectID
 	if claims.Aud != firebaseAnalyticsProjectID || claims.Iss != expectedIss || claims.Sub == "" {
-		return "", errors.New("invalid Firebase project claims")
+		return nil, errors.New("invalid Firebase project claims")
 	}
 	if claims.Exp <= nowSec-30 || claims.Iat > nowSec+120 {
-		return "", errors.New("expired or future token")
+		return nil, errors.New("expired or future token")
+	}
+
+	return &verifiedFirebaseClaims{
+		UID:           claims.Sub,
+		Email:         strings.TrimSpace(claims.Email),
+		Name:          strings.TrimSpace(claims.Name),
+		Picture:       strings.TrimSpace(claims.Picture),
+		EmailVerified: claims.EmailVerified,
+	}, nil
+}
+
+func (a *AnalyticsService) VerifyOwnerBearer(ctx context.Context, authHeader string) (string, error) {
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return "", errors.New("missing bearer token")
+	}
+	rawToken := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	claims, err := a.VerifyAnyFirebaseIDToken(ctx, rawToken)
+	if err != nil {
+		return "", err
 	}
 	if !claims.EmailVerified || !strings.EqualFold(claims.Email, analyticsOwnerEmail) {
 		return "", errors.New("unauthorized owner email")

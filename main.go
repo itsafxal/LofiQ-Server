@@ -97,6 +97,7 @@ func main() {
 
 	hub := NewRoomHub(store)
 	analytics := NewAnalyticsService(store)
+	accountSync := NewAccountSyncService(store, analytics)
 	seedCtx, cancelSeed := context.WithTimeout(context.Background(), 6*time.Second)
 	if err := analytics.EnsureBaseline(seedCtx); err != nil {
 		log.Printf("[ANALYTICS] Baseline seed warning: %v", err)
@@ -307,6 +308,8 @@ func main() {
 		}
 		writeJSON(w, http.StatusOK, out)
 	})
+
+	accountSync.RegisterRoutes(mux, requireAppKey, limiter)
 
 	srv := &http.Server{
 		Addr:              ":" + port,

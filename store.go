@@ -62,7 +62,23 @@ func NewRoomStore(ctx context.Context, mongoURI, dbName string) (*RoomStore, err
 		log.Printf("[STORE] Analytics index warning: %v", err)
 	}
 
-	log.Printf("[STORE] Connected to MongoDB (%s.listen_together_rooms + analytics)", dbName)
+	sessUserIdx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "userKey", Value: 1}, {Key: "revoked", Value: 1}},
+		Options: options.Index().SetName("account_sessions_user_idx"),
+	}
+	sessTokIdx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "tokenHash", Value: 1}},
+		Options: options.Index().SetName("account_sessions_token_idx"),
+	}
+	_, _ = db.Collection("account_sessions").Indexes().CreateMany(ctx, []mongo.IndexModel{sessUserIdx, sessTokIdx})
+
+	qrTTLIdx := mongo.IndexModel{
+		Keys:    bson.D{{Key: "expiresAt", Value: 1}},
+		Options: options.Index().SetExpireAfterSeconds(0).SetName("qr_pairings_ttl_idx"),
+	}
+	_, _ = db.Collection("qr_pairings").Indexes().CreateOne(ctx, qrTTLIdx)
+
+	log.Printf("[STORE] Connected to MongoDB (%s.listen_together_rooms + analytics + sync)", dbName)
 	return &RoomStore{client: client, db: db, col: col}, nil
 }
 
@@ -85,6 +101,27 @@ func (s *RoomStore) AnalyticsSummaryCol() *mongo.Collection {
 		return nil
 	}
 	return s.db.Collection("site_analytics_summary")
+}
+
+func (s *RoomStore) AccountSessionsCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("account_sessions")
+}
+
+func (s *RoomStore) QrPairingsCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("qr_pairings")
+}
+
+func (s *RoomStore) UserLibrariesCol() *mongo.Collection {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Collection("user_libraries")
 }
 
 func (s *RoomStore) IsMongoConnected() bool {
