@@ -30,6 +30,8 @@ const (
 	firebaseAnalyticsProjectID = "sargamify-4e87c"
 	analyticsOwnerEmail        = "itsafxal07@gmail.com"
 	googleSecureTokenCertsURL  = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com"
+	baselineVisitors           = int64(200)
+	baselineDownloads          = int64(61)
 )
 
 var (
@@ -91,6 +93,7 @@ type AnalyticsSummaryDoc struct {
 	LastReceiptID        string `bson:"lastReceiptId" json:"lastReceiptId"`
 	UpdatedAtMs          int64  `bson:"updatedAtMs" json:"updatedAtMs"`
 	MigratedFromFirebase bool   `bson:"migratedFromFirebase,omitempty" json:"migratedFromFirebase,omitempty"`
+	BaselineSeeded       bool   `bson:"baselineSeeded,omitempty" json:"baselineSeeded,omitempty"`
 }
 
 type AnalyticsDashboardResponse struct {
@@ -120,13 +123,58 @@ type AnalyticsService struct {
 }
 
 func NewAnalyticsService(store *RoomStore) *AnalyticsService {
-	return &AnalyticsService{
+	svc := &AnalyticsService{
 		store:    store,
 		certs:    make(map[string]*rsa.PublicKey),
 		inMemRec: make(map[string]AnalyticsReceiptDoc),
 		inMemDay: make(map[string]AnalyticsDailyDoc),
-		inMemSum: AnalyticsSummaryDoc{ID: "global"},
+		inMemSum: AnalyticsSummaryDoc{
+			ID:                   "global",
+			TotalVisitors:        baselineVisitors,
+			TotalDownloads:       baselineDownloads,
+			MigratedFromFirebase: true,
+			BaselineSeeded:       true,
+		},
 	}
+	return svc
+}
+
+// EnsureBaseline seeds the historical baseline (200 visitors / 61 downloads) idempotently once in MongoDB.
+func (a *AnalyticsService) EnsureBaseline(ctx context.Context) error {
+	sumCol := a.store.AnalyticsSummaryCol()
+	if sumCol == nil {
+		return nil
+	}
+	var existing AnalyticsSummaryDoc
+	err := sumCol.FindOne(ctx, bson.M{"_id": "global"}).Decode(&existing)
+	if err == nil && existing.BaselineSeeded {
+		return nil
+	}
+	if err != nil && !errors.Is(err, mongo.ErrNoDocuments) {
+		return err
+	}
+
+	nowMs := time.Now().UTC().UnixMilli()
+	_, err = sumCol.UpdateOne(
+		ctx,
+		bson.M{"_id": "global"},
+		bson.M{
+			"$max": bson.M{
+				"totalVisitors":  baselineVisitors,
+				"totalDownloads": baselineDownloads,
+				"updatedAtMs":    nowMs,
+			},
+			"$setOnInsert": bson.M{
+				"lastReceiptId": "baseline_200_61",
+			},
+			"$set": bson.M{
+				"migratedFromFirebase": true,
+				"baselineSeeded":       true,
+			},
+		},
+		options.Update().SetUpsert(true),
+	)
+	return err
 }
 
 func isAnalyticsAllowedOrigin(origin string) bool {

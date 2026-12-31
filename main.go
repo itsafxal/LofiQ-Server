@@ -97,6 +97,13 @@ func main() {
 
 	hub := NewRoomHub(store)
 	analytics := NewAnalyticsService(store)
+	seedCtx, cancelSeed := context.WithTimeout(context.Background(), 6*time.Second)
+	if err := analytics.EnsureBaseline(seedCtx); err != nil {
+		log.Printf("[ANALYTICS] Baseline seed warning: %v", err)
+	} else {
+		log.Printf("[ANALYTICS] Verified MongoDB summary baseline (min %d visitors / %d downloads)", baselineVisitors, baselineDownloads)
+	}
+	cancelSeed()
 	limiter := newRateLimiter()
 
 	applyAnalyticsCors := func(w http.ResponseWriter, r *http.Request) {
