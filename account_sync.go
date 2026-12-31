@@ -117,6 +117,7 @@ type UserLibraryDoc struct {
 	UID              string                             `bson:"uid" json:"uid"`
 	Email            string                             `bson:"email" json:"email"`
 	DisplayName      string                             `bson:"displayName,omitempty" json:"displayName,omitempty"`
+	PhotoURL         string                             `bson:"photoUrl,omitempty" json:"photoUrl,omitempty"`
 	Favorites        []SyncedSongRecord                 `bson:"favorites" json:"favorites"`
 	FavoriteToggles  map[string]SyncedFavoriteTombstone `bson:"favoriteToggles" json:"favoriteToggles"`
 	Playlists        []SyncedPlaylistRecord             `bson:"playlists" json:"playlists"`
@@ -309,8 +310,55 @@ func (s *AccountSyncService) touchSession(ctx context.Context, sessionID string)
 	return err
 }
 
+func (s *AccountSyncService) lookupStoredPhotoURL(ctx context.Context, userKey string) string {
+	cleanKey := strings.TrimSpace(userKey)
+	if cleanKey == "" {
+		return ""
+	}
+	libCol := s.store.UserLibrariesCol()
+	sessCol := s.store.AccountSessionsCol()
+	if libCol == nil || sessCol == nil {
+		s.memMu.RLock()
+		defer s.memMu.RUnlock()
+		if lib, ok := s.memLib[cleanKey]; ok && strings.HasPrefix(lib.PhotoURL, "https://") {
+			return lib.PhotoURL
+		}
+		for _, sess := range s.memSess {
+			if sess.UserKey == cleanKey && strings.HasPrefix(sess.PhotoURL, "https://") {
+				return sess.PhotoURL
+			}
+		}
+		return ""
+	}
+	var lib UserLibraryDoc
+	if err := libCol.FindOne(ctx, bson.M{"_id": cleanKey}).Decode(&lib); err == nil {
+		if strings.HasPrefix(lib.PhotoURL, "https://") {
+			return lib.PhotoURL
+		}
+	}
+	var sess DeviceSessionDoc
+	if err := sessCol.FindOne(ctx, bson.M{"userKey": cleanKey, "photoUrl": bson.M{"$regex": "^https://"}}).Decode(&sess); err == nil {
+		return sess.PhotoURL
+	}
+	return ""
+}
+
 func (s *AccountSyncService) createOrRefreshSession(ctx context.Context, id authedIdentity, deviceID, deviceName, platform string) (DeviceSessionDoc, string, error) {
 	nowMs := time.Now().UTC().UnixMilli()
+	if id.PhotoURL == "" {
+		id.PhotoURL = s.lookupStoredPhotoURL(ctx, id.UserKey)
+	} else if strings.HasPrefix(id.PhotoURL, "https://") {
+		if libCol := s.store.UserLibrariesCol(); libCol != nil {
+			_, _ = libCol.UpdateOne(ctx, bson.M{"_id": id.UserKey}, bson.M{"$set": bson.M{"photoUrl": id.PhotoURL}})
+		} else {
+			s.memMu.Lock()
+			if lib, ok := s.memLib[id.UserKey]; ok {
+				lib.PhotoURL = id.PhotoURL
+				s.memLib[id.UserKey] = lib
+			}
+			s.memMu.Unlock()
+		}
+	}
 	cleanDeviceID := strings.TrimSpace(deviceID)
 	if cleanDeviceID == "" {
 		randPart, _ := generateRandomHex(8)
@@ -666,11 +714,16 @@ func (s *AccountSyncService) GetQRStatus(ctx context.Context, pairingID string) 
 }
 
 func (s *AccountSyncService) GetLibrary(ctx context.Context, id *authedIdentity) (UserLibraryDoc, error) {
+	resolvedPhoto := id.PhotoURL
+	if resolvedPhoto == "" {
+		resolvedPhoto = s.lookupStoredPhotoURL(ctx, id.UserKey)
+	}
 	empty := UserLibraryDoc{
 		UserKey:          id.UserKey,
 		UID:              id.UID,
 		Email:            id.Email,
 		DisplayName:      id.DisplayName,
+		PhotoURL:         resolvedPhoto,
 		Favorites:        []SyncedSongRecord{},
 		FavoriteToggles:  map[string]SyncedFavoriteTombstone{},
 		Playlists:        []SyncedPlaylistRecord{},
@@ -683,6 +736,9 @@ func (s *AccountSyncService) GetLibrary(ctx context.Context, id *authedIdentity)
 		s.memMu.RLock()
 		defer s.memMu.RUnlock()
 		if doc, ok := s.memLib[id.UserKey]; ok {
+			if doc.PhotoURL == "" {
+				doc.PhotoURL = resolvedPhoto
+			}
 			return doc, nil
 		}
 		return empty, nil
@@ -695,6 +751,9 @@ func (s *AccountSyncService) GetLibrary(ctx context.Context, id *authedIdentity)
 			return empty, nil
 		}
 		return empty, err
+	}
+	if doc.PhotoURL == "" {
+		doc.PhotoURL = resolvedPhoto
 	}
 	if doc.Favorites == nil {
 		doc.Favorites = []SyncedSongRecord{}
@@ -828,11 +887,23 @@ func (s *AccountSyncService) MergeAndSaveLibrary(ctx context.Context, id *authed
 		return mergedPls[i].UpdatedAtMs > mergedPls[j].UpdatedAtMs
 	})
 
+	resolvedPhoto := id.PhotoURL
+	if resolvedPhoto == "" {
+		resolvedPhoto = current.PhotoURL
+	}
+	if resolvedPhoto == "" && strings.HasPrefix(incoming.PhotoURL, "https://") {
+		resolvedPhoto = incoming.PhotoURL
+	}
+	if resolvedPhoto == "" {
+		resolvedPhoto = s.lookupStoredPhotoURL(ctx, id.UserKey)
+	}
+
 	out := UserLibraryDoc{
 		UserKey:          id.UserKey,
 		UID:              id.UID,
 		Email:            id.Email,
 		DisplayName:      id.DisplayName,
+		PhotoURL:         resolvedPhoto,
 		Favorites:        mergedFavs,
 		FavoriteToggles:  toggles,
 		Playlists:        mergedPls,
@@ -894,8 +965,12 @@ func (s *AccountSyncService) RegisterRoutes(
 			DeviceID   string `json:"deviceId"`
 			DeviceName string `json:"deviceName"`
 			Platform   string `json:"platform"`
+			PhotoURL   string `json:"photoUrl"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+		if id.PhotoURL == "" && strings.HasPrefix(strings.TrimSpace(req.PhotoURL), "https://") {
+			id.PhotoURL = strings.TrimSpace(req.PhotoURL)
+		}
 		sess, rawTok, err := s.createOrRefreshSession(r.Context(), *id, req.DeviceID, req.DeviceName, req.Platform)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "session_create_failed"})
@@ -937,9 +1012,22 @@ func (s *AccountSyncService) RegisterRoutes(
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "sessions_list_failed"})
 			return
 		}
+		photoOut := id.PhotoURL
+		if photoOut == "" {
+			for _, sessItem := range sessions {
+				if strings.HasPrefix(sessItem.PhotoURL, "https://") {
+					photoOut = sessItem.PhotoURL
+					break
+				}
+			}
+		}
+		if photoOut == "" {
+			photoOut = s.lookupStoredPhotoURL(r.Context(), id.UserKey)
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":       true,
 			"email":    id.Email,
+			"photoUrl": photoOut,
 			"sessions": sessions,
 		})
 	})
