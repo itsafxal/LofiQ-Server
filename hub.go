@@ -472,6 +472,13 @@ func (h *RoomHub) readPump(ar *activeRoom, c *clientConn) {
 		}
 
 		switch in.Type {
+		case "time_ping":
+			h.sendDirect(c, WsOutboundMessage{
+				Type:         "time_pong",
+				ClientTimeMs: in.ClientTimeMs,
+				ServerTimeMs: time.Now().UnixMilli(),
+			})
+
 		case "state_sync":
 			if !c.isHost {
 				continue
@@ -493,7 +500,14 @@ func (h *RoomHub) readPump(ar *activeRoom, c *clientConn) {
 				ar.state.SongProviderID = in.SongProviderID
 			}
 			ar.state.IsPlaying = in.IsPlaying
-			ar.state.PositionMs = in.PositionMs
+			adjPos := in.PositionMs
+			if in.IsPlaying && in.LastUpdatedMs > 0 {
+				deltaMs := nowMs - in.LastUpdatedMs
+				if deltaMs > 0 && deltaMs < 3000 {
+					adjPos += deltaMs
+				}
+			}
+			ar.state.PositionMs = adjPos
 			ar.state.LastUpdatedMs = nowMs
 			snapshotCopy := ar.state
 			shouldPersist := songChanged || ar.lastSavedID != in.SongID

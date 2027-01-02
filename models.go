@@ -76,6 +76,7 @@ type WsInboundMessage struct {
 	IsPlaying           bool   `json:"isPlaying,omitempty"`
 	PositionMs          int64  `json:"positionMs,omitempty"`
 	LastUpdatedMs       int64  `json:"lastUpdatedMs,omitempty"`
+	ClientTimeMs        int64  `json:"clientTimeMs,omitempty"`
 	Emoji               string `json:"emoji,omitempty"`
 	ReactionID          string `json:"reactionId,omitempty"`
 }
@@ -86,5 +87,6 @@ type WsOutboundMessage struct {
 	Reaction      *SyncReaction `json:"reaction,omitempty"`
 	ListenerCount *int          `json:"listenerCount,omitempty"`
 	Reason        string        `json:"reason,omitempty"`
+	ClientTimeMs  int64         `json:"clientTimeMs,omitempty"`
 	ServerTimeMs  int64         `json:"serverTimeMs"`
 }
