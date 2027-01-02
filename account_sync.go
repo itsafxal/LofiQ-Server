@@ -205,7 +205,10 @@ func (s *AccountSyncService) resolveAuth(ctx context.Context, r *http.Request) (
 	if strings.HasPrefix(token, sessionTokenPrefix) {
 		tokHash := hashToken(token)
 		sess, err := s.findSessionByTokenHash(ctx, tokHash)
-		if err != nil || sess == nil || sess.Revoked {
+		if err != nil {
+			return nil, errors.New("database_unavailable")
+		}
+		if sess == nil || sess.Revoked {
 			return nil, errors.New("session_revoked")
 		}
 		_ = s.touchSession(ctx, sess.SessionID)
@@ -681,6 +684,9 @@ func (s *AccountSyncService) GetQRStatus(ctx context.Context, pairingID string) 
 		if !v.Approved {
 			return map[string]any{"status": "pending", "expiresAtMs": v.ExpiresAtMs}, nil
 		}
+		if v.Claimed || strings.TrimSpace(v.SessionToken) == "" {
+			return map[string]any{"status": "already_claimed"}, nil
+		}
 		tok := v.SessionToken
 		v.SessionToken = ""
 		v.Claimed = true
@@ -705,21 +711,31 @@ func (s *AccountSyncService) GetQRStatus(ctx context.Context, pairingID string) 
 	if !doc.Approved {
 		return map[string]any{"status": "pending", "expiresAtMs": doc.ExpiresAtMs}, nil
 	}
+	if doc.Claimed || strings.TrimSpace(doc.SessionToken) == "" {
+		return map[string]any{"status": "already_claimed"}, nil
+	}
 
-	resp := map[string]any{
+	// Atomically claim the one-time sessionToken so concurrent polls can never receive an empty token.
+	var claimedDoc QrPairingDoc
+	claimErr := col.FindOneAndUpdate(
+		ctx,
+		bson.M{"_id": cleanPID, "approved": true, "claimed": bson.M{"$ne": true}, "sessionToken": bson.M{"$ne": ""}},
+		bson.M{"$set": bson.M{"sessionToken": "", "claimed": true}},
+		options.FindOneAndUpdate().SetReturnDocument(options.Before),
+	).Decode(&claimedDoc)
+	if claimErr != nil || strings.TrimSpace(claimedDoc.SessionToken) == "" {
+		return map[string]any{"status": "already_claimed"}, nil
+	}
+
+	return map[string]any{
 		"status":       "approved",
-		"uid":          doc.UID,
-		"email":        doc.Email,
-		"displayName":  doc.DisplayName,
-		"photoUrl":     doc.PhotoURL,
-		"sessionId":    doc.SessionID,
-		"sessionToken": doc.SessionToken,
-	}
-	// Clear sessionToken immediately after first claim so QR polling cannot replay credentials
-	if doc.SessionToken != "" {
-		_, _ = col.UpdateOne(ctx, bson.M{"_id": cleanPID}, bson.M{"$set": bson.M{"sessionToken": "", "claimed": true}})
-	}
-	return resp, nil
+		"uid":          claimedDoc.UID,
+		"email":        claimedDoc.Email,
+		"displayName":  claimedDoc.DisplayName,
+		"photoUrl":     claimedDoc.PhotoURL,
+		"sessionId":    claimedDoc.SessionID,
+		"sessionToken": claimedDoc.SessionToken,
+	}, nil
 }
 
 func (s *AccountSyncService) GetLibrary(ctx context.Context, id *authedIdentity) (UserLibraryDoc, error) {
@@ -966,7 +982,11 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		id, err := s.resolveAuth(r.Context(), r)
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusUnauthorized
+			if err.Error() == "database_unavailable" {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
@@ -1014,7 +1034,11 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		id, err := s.resolveAuth(r.Context(), r)
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusUnauthorized
+			if err.Error() == "database_unavailable" {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		sessions, err := s.ListSessions(r.Context(), id)
@@ -1058,7 +1082,11 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		id, err := s.resolveAuth(r.Context(), r)
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusUnauthorized
+			if err.Error() == "database_unavailable" {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
@@ -1168,7 +1196,11 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		id, err := s.resolveAuth(r.Context(), r)
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusUnauthorized
+			if err.Error() == "database_unavailable" {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 4*1024)
@@ -1213,7 +1245,11 @@ func (s *AccountSyncService) RegisterRoutes(
 		}
 		id, err := s.resolveAuth(r.Context(), r)
 		if err != nil {
-			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": err.Error()})
+			status := http.StatusUnauthorized
+			if err.Error() == "database_unavailable" {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
 		if r.Method == http.MethodGet {
